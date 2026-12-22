@@ -1,0 +1,20 @@
+# Add this to ~/.ssh/config on your Mac.
+# Replace BASTION_PUBLIC_IP and, if needed, the IdentityFile path.
+# Ensure the file is private: chmod 600 ~/.ssh/config
+
+Host hetzner-bastion
+    HostName BASTION_PUBLIC_IP
+    User root
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+
+Host hetzner-app
+    HostName 10.0.2.10
+    User root
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    ProxyJump hetzner-bastion
+    ServerAliveInterval 30
+    ServerAliveCountMax 3

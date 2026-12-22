@@ -1,0 +1,145 @@
+#cloud-config
+package_update: false
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/00-root-key-only.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      PermitRootLogin prohibit-password
+      PubkeyAuthentication yes
+      PasswordAuthentication no
+  - path: /etc/systemd/resolved.conf.d/99-private-app-dns.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Resolve]
+      DNS=1.1.1.1 8.8.8.8
+      FallbackDNS=9.9.9.9
+  - path: /usr/local/sbin/set-private-default-route.sh
+    owner: root:root
+    permissions: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      for attempt in $(seq 1 30); do
+        APP_IF="$(ip -o -4 addr show | awk '$4 ~ /^10[.]0[.]2[.]10\// {print $2; exit}')"
+        if [[ -n "$APP_IF" ]]; then
+          # The next hop is always Hetzner's gateway. The network route in
+          # Terraform forwards internet traffic from there to the bastion.
+          ip route replace default via 10.0.0.1 dev "$APP_IF" onlink
+          exit 0
+        fi
+        sleep 2
+      done
+
+      echo "Private interface with 10.0.2.10 not found." >&2
+      exit 1
+
+  - path: /etc/systemd/system/private-default-route.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Route app server outbound traffic through bastion NAT
+      Wants=network-online.target
+      After=network-online.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/set-private-default-route.sh
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /opt/app/docker-compose.yml
+    permissions: "0644"
+    content: |
+      services:
+        nginx:
+          image: nginx:stable-alpine
+          restart: unless-stopped
+          ports: ["80:80"]
+          volumes: ["./nginx-apache.conf:/etc/nginx/conf.d/apache.conf:ro"]
+        apache:
+          image: httpd:2.4-alpine
+          restart: unless-stopped
+          ports: ["8080:80"]
+        mysql:
+          image: mysql:8.4
+          restart: unless-stopped
+          environment:
+            MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+          ports: ["127.0.0.1:3306:3306"]
+          volumes: ["mysql_data:/var/lib/mysql"]
+        postgres:
+          image: postgres:17
+          restart: unless-stopped
+          environment:
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+          ports: ["127.0.0.1:5432:5432"]
+          volumes: ["postgres_data:/var/lib/postgresql/data"]
+        mongodb:
+          image: mongo:8.0
+          restart: unless-stopped
+          command: ["--wiredTigerCacheSizeGB", "0.5"]
+          environment:
+            MONGO_INITDB_ROOT_USERNAME: admin
+            MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+          ports: ["127.0.0.1:27017:27017"]
+          volumes: ["mongo_data:/data/db"]
+      volumes:
+        mysql_data:
+        postgres_data:
+        mongo_data:
+      networks:
+        default:
+          driver_opts:
+            com.docker.network.driver.mtu: "1450"
+  - path: /opt/app/nginx-apache.conf
+    permissions: "0644"
+    content: |
+      server {
+        listen 80;
+        server_name apache.nagarjuna.space;
+        location / {
+          proxy_pass http://apache:80;
+          proxy_set_header Host $host;
+        }
+      }
+  - path: /usr/local/sbin/bootstrap-app.sh
+    permissions: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      # Wait (up to about 10 minutes) for the bastion NAT to be ready.
+      for attempt in $(seq 1 60); do
+        curl -4 -s -o /dev/null --max-time 5 https://registry-1.docker.io/v2/ && break
+        sleep 5
+      done
+
+      apt-get update
+      apt-get install -y docker.io docker-compose-v2
+      systemctl enable --now docker
+
+      # Passwords are generated on the server, so they are not in Git or tfstate.
+      if [[ ! -f /opt/app/.env ]]; then
+        umask 077
+        for name in MYSQL_ROOT_PASSWORD POSTGRES_PASSWORD MONGO_ROOT_PASSWORD; do
+          echo "$name=$(openssl rand -hex 24)"
+        done > /opt/app/.env
+      fi
+
+      cd /opt/app && docker compose up -d
+
+runcmd:
+  # Keep /etc/resolv.conf connected to systemd-resolved's local stub resolver.
+  - [ln, -sfn, /run/systemd/resolve/stub-resolv.conf, /etc/resolv.conf]
+  - [systemctl, restart, systemd-resolved]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, private-default-route.service]
+  - [bash, -c, "/usr/local/sbin/bootstrap-app.sh"]
+  - [bash, -lc, "mkdir -p /run/sshd && sshd -t && systemctl restart ssh"]

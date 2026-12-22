@@ -1,0 +1,11 @@
+variable "name" { type = string }
+variable "location" { type = string }
+variable "image" { type = string }
+variable "server_type" { type = string }
+variable "ssh_key_name" { type = string }
+variable "private_ip" { type = string }
+variable "subnet_id" { type = string }
+variable "ipv4_enabled" { type = bool }
+variable "ipv6_enabled" { type = bool }
+variable "user_data" { type = string }
+variable "labels" { type = map(string) }
